@@ -221,6 +221,7 @@
   var circles = [];
   var snapTimeout;
   var isSnapping = false;
+  var lastSnapDir = 0;
 
   function resizeCanvas() {
     if (!canvas) return;
@@ -240,31 +241,39 @@
     });
   }
 
-  function getDotPosition(progress) {
+  /* Compute dot coordinates based on viewport center relative to actual circle Y positions */
+  function getDotPositionAtViewY(viewCenterDocY, scrollY) {
     if (!circles.length) return { x: 0, y: 0 };
-    if (progress <= 0) return { x: circles[0].x, y: circles[0].y - window.scrollY };
-    if (progress >= 1) {
-      var last = circles[circles.length - 1];
-      return { x: last.x, y: last.y - window.scrollY };
+    var first = circles[0];
+    var last = circles[circles.length - 1];
+
+    if (viewCenterDocY <= first.y) {
+      return { x: first.x, y: first.y - scrollY };
     }
-    var totalSeg = circles.length - 1;
-    var segFloat = progress * totalSeg;
-    var segIdx = Math.min(Math.floor(segFloat), totalSeg - 1);
-    var t = segFloat - segIdx;
-    var c1 = circles[segIdx], c2 = circles[segIdx + 1];
-    return {
-      x: c1.x + (c2.x - c1.x) * t,
-      y: c1.y + (c2.y - c1.y) * t - window.scrollY
-    };
+    if (viewCenterDocY >= last.y) {
+      return { x: last.x, y: last.y - scrollY };
+    }
+
+    for (var i = 0; i < circles.length - 1; i++) {
+      var c1 = circles[i];
+      var c2 = circles[i + 1];
+      if (viewCenterDocY >= c1.y && viewCenterDocY <= c2.y) {
+        var span = c2.y - c1.y;
+        var t = span > 0 ? (viewCenterDocY - c1.y) / span : 0;
+        return {
+          x: c1.x + (c2.x - c1.x) * t,
+          y: c1.y + (c2.y - c1.y) * t - scrollY
+        };
+      }
+    }
+    return { x: last.x, y: last.y - scrollY };
   }
 
   function drawCanvas() {
     if (!ctx || !timelineWrapper || !circles.length) return;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     var scrollY = window.scrollY;
-    var wrapperTop = timelineWrapper.getBoundingClientRect().top + scrollY;
-    var viewH = window.innerHeight;
-    var wrapperHeight = timelineWrapper.offsetHeight;
+    var viewCenterDocY = scrollY + window.innerHeight / 2;
 
     if (circles.length > 1) {
       ctx.strokeStyle = "rgba(34, 211, 238, 0.4)";
@@ -280,15 +289,10 @@
       ctx.shadowBlur = 0;
     }
 
-    var progressStart = wrapperTop;
-    var progressEnd = wrapperTop + wrapperHeight - viewH;
-    var progress = (scrollY - progressStart) / (progressEnd - progressStart);
-    progress = Math.max(0, Math.min(1, progress));
-
     var trailSteps = 6;
+    var trailSpacingPx = 18;
     for (var s = trailSteps; s > 0; s--) {
-      var tp = Math.max(0, progress - s * 0.015);
-      var pos = getDotPosition(tp);
+      var pos = getDotPositionAtViewY(viewCenterDocY - s * trailSpacingPx, scrollY);
       var alpha = 0.2 * (1 - s / (trailSteps + 1));
       var radius = 8 * (1 - s / (trailSteps + 1));
       ctx.beginPath();
@@ -300,7 +304,7 @@
       ctx.shadowBlur = 0;
     }
 
-    var main = getDotPosition(progress);
+    var main = getDotPositionAtViewY(viewCenterDocY, scrollY);
     ctx.beginPath();
     ctx.arc(main.x, main.y, 12, 0, Math.PI * 2);
     ctx.fillStyle = "rgba(34, 211, 238, 0.28)";
@@ -328,17 +332,16 @@
     return closest;
   }
 
-  function snapToSlide(index) {
-    if (isSnapping || !timelineWrapper) return;
+  function snapToSlide(index, dir) {
     var slide = slides[index];
     if (!slide) return;
-    var wrapperRect = timelineWrapper.getBoundingClientRect();
-    var onTimeline =
-      wrapperRect.top < window.innerHeight && wrapperRect.bottom > 0;
-    if (!onTimeline) return;
     isSnapping = true;
+    lastSnapDir = dir;
     slide.scrollIntoView({ behavior: "smooth", block: "center" });
-    setTimeout(function () { isSnapping = false; }, 550);
+    setTimeout(function () {
+      isSnapping = false;
+      lastSnapDir = 0;
+    }, 500);
   }
 
   function bindTimeline() {
@@ -347,29 +350,46 @@
     window.addEventListener(
       "wheel",
       function (e) {
-        if (reduceMotion) return;
-        if (isSnapping) isSnapping = false;
-        var wrapperRect = timelineWrapper.getBoundingClientRect();
-        var onTimeline =
-          wrapperRect.top < window.innerHeight && wrapperRect.bottom > 0;
-        if (!onTimeline) return;
-        clearTimeout(snapTimeout);
+        if (reduceMotion || Math.abs(e.deltaY) < 4) return;
+
         var dir = e.deltaY > 0 ? 1 : -1;
+        /* Ignore inertia wheel events in the same direction while already snapping */
+        if (isSnapping && dir === lastSnapDir) return;
+
         var viewH = window.innerHeight;
-        var enteringFromTop = wrapperRect.top > 0 && dir > 0;
-        var enteringFromBottom = wrapperRect.bottom < viewH && dir < 0;
-        var target;
-        if (enteringFromTop) {
-          target = 0;
-        } else if (enteringFromBottom) {
-          target = slides.length - 1;
-        } else {
-          var current = getCurrentSlideIndex();
-          target = Math.max(0, Math.min(slides.length - 1, current + dir));
+        var viewCenter = viewH / 2;
+        var firstRect = slides[0].getBoundingClientRect();
+        var lastRect = slides[slides.length - 1].getBoundingClientRect();
+        var firstCenter = firstRect.top + firstRect.height / 2;
+        var lastCenter = lastRect.top + lastRect.height / 2;
+
+        /* Outside the timeline active zone: allow normal free scrolling */
+        if (firstRect.top > viewH * 0.85 || lastRect.bottom < viewH * 0.15) {
+          return;
         }
-        var now = getCurrentSlideIndex();
-        if (target !== now) {
-          snapTimeout = setTimeout(function () { snapToSlide(target); }, 50);
+
+        clearTimeout(snapTimeout);
+        var target = null;
+
+        if (firstCenter > viewCenter + 40 && dir > 0) {
+          /* Entering timeline from above */
+          target = 0;
+        } else if (lastCenter < viewCenter - 40 && dir < 0) {
+          /* Entering timeline from below */
+          target = slides.length - 1;
+        } else if (firstCenter <= viewCenter + 40 && lastCenter >= viewCenter - 40) {
+          /* Inside the timeline slides */
+          var current = getCurrentSlideIndex();
+          var next = current + dir;
+          /* Let the user exit freely when scrolling up on slide 0 or down on the last slide */
+          if (next < 0 || next >= slides.length) return;
+          target = next;
+        }
+
+        if (target !== null) {
+          snapTimeout = setTimeout(function () {
+            snapToSlide(target, dir);
+          }, 45);
         }
       },
       { passive: true }
